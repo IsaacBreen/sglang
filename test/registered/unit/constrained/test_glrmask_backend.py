@@ -253,8 +253,43 @@ def test_glrmask_structural_tag_module_bind(gpt2_tokenizer):
         }
     )
     g_req = backend.dispatch_structural_tag(payload_req)
-    assert g_req.try_accept_tokens(
+    assert not g_req.try_accept_tokens(
         gpt2_tokenizer.encode("Just text", add_special_tokens=False)
     )
     with pytest.raises(ValueError):
         g_req.accept_token(eos_id)
+
+    # Modern required single-tag mode constrains the beginning and the end.
+    spec = {
+        "type": "structural_tag",
+        "format": {
+            "type": "triggered_tags",
+            "triggers": ["<call>"],
+            "tags": [
+                {
+                    "type": "tag",
+                    "begin": "<call>",
+                    "content": {
+                        "type": "json_schema",
+                        "json_schema": {"type": "boolean"},
+                    },
+                    "end": "</call>",
+                }
+            ],
+            "at_least_one": True,
+            "stop_after_first": True,
+        },
+    }
+    g_single = backend.dispatch_structural_tag(json.dumps(spec))
+    assert not isinstance(g_single, InvalidGrammarObject)
+    assert not g_single.try_accept_tokens(
+        gpt2_tokenizer.encode("text", add_special_tokens=False)
+    )
+    assert g_single.try_accept_tokens(
+        gpt2_tokenizer.encode("<call>true</call>", add_special_tokens=False)
+    )
+    assert not g_single.try_accept_tokens(
+        gpt2_tokenizer.encode("text", add_special_tokens=False)
+    )
+    g_single.accept_token(eos_id)
+    assert g_single.is_terminated()

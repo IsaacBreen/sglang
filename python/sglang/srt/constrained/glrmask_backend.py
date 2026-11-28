@@ -367,10 +367,20 @@ class GLRMaskBackend(BaseGrammarBackend):
         structures: list[dict[str, Any]],
         triggers: list[str],
         at_least_one: bool = False,
+        stop_after_first: bool = False,
+        excludes: list[str] | None = None,
     ) -> BaseGrammarObject:
         if not structures:
             raise ValueError("structural_tag requires at least one structure")
-        term_defs, fa_src = _build_no_trigger_fa(triggers)
+        if not triggers or any(not isinstance(t, str) or not t for t in triggers):
+            raise ValueError("structural_tag requires nonempty triggers")
+        if any(
+            sum(s["begin"].startswith(t) for t in triggers) != 1 for s in structures
+        ):
+            raise ValueError("Every structural tag must start with exactly one trigger")
+        if any(not any(s["begin"].startswith(t) for s in structures) for t in triggers):
+            raise ValueError("Every trigger must match a structural tag")
+        term_defs, fa_src = _build_no_trigger_fa([*triggers, *(excludes or [])])
         extern_decls = []
         tag_rules = []
         tag_names = []
@@ -388,7 +398,12 @@ class GLRMaskBackend(BaseGrammarBackend):
                 schema = json.loads(schema)
             schemas.append((ext_name, schema))
 
-        rep = "+" if at_least_one else "*"
+        if stop_after_first:
+            doc = "tag_call" if at_least_one else "free_text tag_call?"
+        elif at_least_one:
+            doc = "tag_call free_text (tag_call free_text)*"
+        else:
+            doc = "free_text (tag_call free_text)*"
         glrm_src = "\n".join(
             [
                 "glrm 1;",
@@ -398,7 +413,7 @@ class GLRMaskBackend(BaseGrammarBackend):
                 f"nt free_text = {fa_src};",
                 *tag_rules,
                 f"nt tag_call = {' | '.join(tag_names)};",
-                f"nt doc = free_text (tag_call free_text){rep};",
+                f"nt doc = {doc};",
             ]
         )
         module = self.glrmask.Module(self.glrmask.Grammar.from_glrm(glrm_src))
@@ -414,24 +429,39 @@ class GLRMaskBackend(BaseGrammarBackend):
                     structures=structural_tag["structures"],
                     triggers=structural_tag["triggers"],
                     at_least_one=bool(structural_tag.get("at_least_one", False)),
+                    stop_after_first=bool(
+                        structural_tag.get("stop_after_first", False)
+                    ),
+                    excludes=structural_tag.get("excludes", []),
                 )
             fmt = structural_tag.get("format")
             if isinstance(fmt, dict) and fmt.get("type") == "triggered_tags":
                 tags = fmt.get("tags", [])
-                structures = [
-                    {
-                        "begin": t["begin"],
-                        "schema": t["content"].get("json_schema", t["content"])
-                        if isinstance(t.get("content"), dict)
-                        else {"type": "object"},
-                        "end": t["end"],
-                    }
-                    for t in tags
-                ]
+                structures = []
+                for t in tags:
+                    content = t.get("content")
+                    if (
+                        not isinstance(content, dict)
+                        or content.get("type") != "json_schema"
+                        or content.get("style", "json") != "json"
+                        or content.get("any_order", False)
+                    ):
+                        raise ValueError(
+                            "GLRMask structural tags require ordered JSON schema content"
+                        )
+                    structures.append(
+                        {
+                            "begin": t["begin"],
+                            "schema": content["json_schema"],
+                            "end": t["end"],
+                        }
+                    )
                 return self._compile_triggered_tags(
                     structures=structures,
                     triggers=fmt.get("triggers", []),
                     at_least_one=bool(fmt.get("at_least_one", False)),
+                    stop_after_first=bool(fmt.get("stop_after_first", False)),
+                    excludes=fmt.get("excludes", []),
                 )
             return InvalidGrammarObject(
                 "The GLRMask backend only supports legacy and triggered_tags structural_tag formats"
