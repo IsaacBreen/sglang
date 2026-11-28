@@ -14,6 +14,7 @@
 """Constrained decoding with GLRMask 1.0 backend."""
 
 import importlib
+import json
 import logging
 import re
 from collections.abc import Iterable
@@ -34,6 +35,7 @@ from sglang.srt.constrained.base_grammar_backend import (
 from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
     set_token_filter_torch,
 )
+from sglang.srt.constrained.utils import is_legacy_structural_tag
 from transformers import PreTrainedTokenizerFast
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,72 @@ def _create_llguidance_tokenizer(
 
 def _escape_lark_regex(pattern: str) -> str:
     return re.sub(r"(?<!\\)/", r"\/", pattern)
+
+
+def _glrm_escape_lit(s: str) -> str:
+    escaped = (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace("\0", "\\0")
+    )
+    return f'"{escaped}"'
+
+
+def _build_no_trigger_fa(triggers: list[str]) -> tuple[str, str]:
+    clean = [t for t in triggers if t]
+    if not clean:
+        return (
+            "t FREE_ANY = /./s;",
+            "fa {\n    start q0\n    accept q0\n    edge q0 -> q0: FREE_ANY\n}",
+        )
+    trig_set = set(clean)
+    prefixes = {""}
+    for t in clean:
+        for i in range(1, len(t)):
+            prefixes.add(t[:i])
+    ordered = sorted(prefixes, key=lambda s: (len(s), s))
+    state_id = {p: i for i, p in enumerate(ordered)}
+    first_chars = sorted({t[0] for t in clean})
+
+    def neg_class(chars: list[str]) -> str:
+        esc = "".join("\\" + c if c in "\\]^-" else c for c in chars)
+        return f"/[^{esc}]/s"
+
+    term_defs = []
+    lines = [
+        "fa {",
+        "    start q0",
+        "    accept " + ", ".join(f"q{i}" for i in range(len(ordered))),
+    ]
+    for p, pid in state_id.items():
+        special_chars = sorted(
+            {t[len(p)] for t in clean if len(t) > len(p) and t.startswith(p)}
+            | set(first_chars)
+        )
+        for ch in special_chars:
+            cand = p + ch
+            if any(cand.endswith(t) for t in trig_set):
+                continue
+            nxt = ""
+            for k in range(len(cand)):
+                suf = cand[k:]
+                if suf in state_id:
+                    nxt = suf
+                    break
+            lines.append(f"    edge q{pid} -> q{state_id[nxt]}: {_glrm_escape_lit(ch)}")
+        if special_chars:
+            tname = f"OTHER_{pid}"
+            term_defs.append(f"t {tname} = {neg_class(special_chars)};")
+            lines.append(f"    edge q{pid} -> q0: {tname}")
+        else:
+            tname = f"ANY_{pid}"
+            term_defs.append(f"t {tname} = /./s;")
+            lines.append(f"    edge q{pid} -> q0: {tname}")
+    lines.append("}")
+    return "\n".join(term_defs), "\n".join(lines)
 
 
 class GLRMaskGrammar(BaseGrammarObject):
@@ -294,7 +362,87 @@ class GLRMaskBackend(BaseGrammarBackend):
             logger.error(f"Hit invalid ebnf/lark/glrm grammar: {key_string=}, {e=}")
             return InvalidGrammarObject(str(e))
 
-    def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
-        return InvalidGrammarObject(
-            "The GLRMask backend does not support structural_tag"
+    def _compile_triggered_tags(
+        self,
+        structures: list[dict[str, Any]],
+        triggers: list[str],
+        at_least_one: bool = False,
+    ) -> BaseGrammarObject:
+        if not structures:
+            raise ValueError("structural_tag requires at least one structure")
+        term_defs, fa_src = _build_no_trigger_fa(triggers)
+        extern_decls = []
+        tag_rules = []
+        tag_names = []
+        schemas: list[tuple[str, Any]] = []
+        for idx, structure in enumerate(structures):
+            ext_name = f"TAG_{idx}"
+            extern_decls.append(f"extern grammar {ext_name};")
+            begin = _glrm_escape_lit(structure["begin"])
+            end = _glrm_escape_lit(structure["end"])
+            tag_rule = f"tag_{idx}"
+            tag_rules.append(f"nt {tag_rule} = {begin} {ext_name} {end};")
+            tag_names.append(tag_rule)
+            schema = structure.get("schema")
+            if isinstance(schema, str):
+                schema = json.loads(schema)
+            schemas.append((ext_name, schema))
+
+        rep = "+" if at_least_one else "*"
+        glrm_src = "\n".join(
+            [
+                "glrm 1;",
+                *extern_decls,
+                "start doc;",
+                term_defs,
+                f"nt free_text = {fa_src};",
+                *tag_rules,
+                f"nt tag_call = {' | '.join(tag_names)};",
+                f"nt doc = free_text (tag_call free_text){rep};",
+            ]
         )
+        module = self.glrmask.Module(self.glrmask.Grammar.from_glrm(glrm_src))
+        for ext_name, schema in schemas:
+            module.bind(ext_name, self.glrmask.Grammar.from_json_schema(schema))
+        return self._compile(module)
+
+    def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
+        try:
+            structural_tag = json.loads(key_string)
+            if is_legacy_structural_tag(structural_tag):
+                return self._compile_triggered_tags(
+                    structures=structural_tag["structures"],
+                    triggers=structural_tag["triggers"],
+                    at_least_one=bool(structural_tag.get("at_least_one", False)),
+                )
+            fmt = structural_tag.get("format")
+            if isinstance(fmt, dict) and fmt.get("type") == "triggered_tags":
+                tags = fmt.get("tags", [])
+                structures = [
+                    {
+                        "begin": t["begin"],
+                        "schema": t["content"].get("json_schema", t["content"])
+                        if isinstance(t.get("content"), dict)
+                        else {"type": "object"},
+                        "end": t["end"],
+                    }
+                    for t in tags
+                ]
+                return self._compile_triggered_tags(
+                    structures=structures,
+                    triggers=fmt.get("triggers", []),
+                    at_least_one=bool(fmt.get("at_least_one", False)),
+                )
+            return InvalidGrammarObject(
+                "The GLRMask backend only supports legacy and triggered_tags structural_tag formats"
+            )
+        except (
+            AssertionError,
+            self.glrmask.GLRMaskError,
+            ValueError,
+            TypeError,
+            KeyError,
+            json.JSONDecodeError,
+        ) as e:
+            logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
+            return InvalidGrammarObject(str(e))

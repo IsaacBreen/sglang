@@ -106,7 +106,7 @@ def test_glrmask_backend_dispatch_types_and_copy(gpt2_tokenizer):
     g_glrm.accept_token(eos_id)
     assert g_glrm.is_terminated()
 
-    # structural_tag unsupported
+    # invalid structural_tag returns InvalidGrammarObject
     g_st = backend.dispatch_structural_tag("{}")
     assert isinstance(g_st, InvalidGrammarObject)
 
@@ -173,3 +173,88 @@ def test_glrmask_lltokenizer_roundtrip(model_id, has_dummy_prefix):
         for tid in ids:
             assert state.commit_token(tid)
         assert state.is_accepting()
+
+
+def test_glrmask_structural_tag_module_bind(gpt2_tokenizer):
+    backend = GLRMaskBackend(gpt2_tokenizer, n_vocab=len(gpt2_tokenizer))
+    eos_id = gpt2_tokenizer.eos_token_id
+    payload = json.dumps(
+        {
+            "type": "structural_tag",
+            "structures": [
+                {
+                    "begin": "<tool_call>",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"x": {"type": "integer"}},
+                        "required": ["x"],
+                        "additionalProperties": False,
+                    },
+                    "end": "</tool_call>",
+                },
+                {
+                    "begin": "<alt>",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"y": {"type": "string"}},
+                        "required": ["y"],
+                        "additionalProperties": False,
+                    },
+                    "end": "</alt>",
+                },
+            ],
+            "triggers": ["<tool_call>", "<alt>"],
+        }
+    )
+    g = backend.dispatch_structural_tag(payload)
+    assert not isinstance(g, InvalidGrammarObject)
+    assert g.try_accept_tokens(
+        gpt2_tokenizer.encode(
+            'Hello <tool_call>{"x": 7}</tool_call> world', add_special_tokens=False
+        )
+    )
+    g.accept_token(eos_id)
+    assert g.is_terminated()
+
+    # Plain free text without tags is allowed when at_least_one is False
+    g_plain = g.copy()
+    assert g_plain.try_accept_tokens(
+        gpt2_tokenizer.encode(
+            "Plain text with <angle> brackets.", add_special_tokens=False
+        )
+    )
+    g_plain.accept_token(eos_id)
+    assert g_plain.is_terminated()
+
+    # Invalid JSON after trigger is rejected
+    g_bad = g.copy()
+    assert not g_bad.try_accept_tokens(
+        gpt2_tokenizer.encode("Hello <tool_call>not json", add_special_tokens=False)
+    )
+
+    # at_least_one=True rejects plain text without any tag
+    payload_req = json.dumps(
+        {
+            "type": "structural_tag",
+            "at_least_one": True,
+            "structures": [
+                {
+                    "begin": "<call>",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"],
+                        "additionalProperties": False,
+                    },
+                    "end": "</call>",
+                }
+            ],
+            "triggers": ["<call>"],
+        }
+    )
+    g_req = backend.dispatch_structural_tag(payload_req)
+    assert g_req.try_accept_tokens(
+        gpt2_tokenizer.encode("Just text", add_special_tokens=False)
+    )
+    with pytest.raises(ValueError):
+        g_req.accept_token(eos_id)
