@@ -479,6 +479,14 @@ def create_grammar_backend(
             n_vocab=vocab_size,
             eos_token_ids=eos_token_ids,
         )
+    elif name == "glrmask":
+        from sglang.srt.constrained.glrmask_backend import GLRMaskBackend
+
+        grammar_backend = GLRMaskBackend(
+            tokenizer=tokenizer,
+            n_vocab=vocab_size,
+            eos_token_ids=eos_token_ids,
+        )
     elif name == "none":
         if get_serving().enable_strict_thinking:
             raise ValueError(
